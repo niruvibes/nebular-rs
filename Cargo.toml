@@ -1,0 +1,27 @@
+[package]
+name = "nebular-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Wired host tools for the Hanshow Nebular-350R-N E3HG"
+
+[lib]
+name = "nebular_rs"
+
+[[bin]]
+name = "nebular"
+path = "src/main.rs"
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+font8x8 = "0.3"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4.8", default-features = false }
+sha2 = "0.10"
+thiserror = "2"
