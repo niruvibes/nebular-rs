@@ -9,8 +9,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::device::{NebularDevice, validate_ram_firmware};
+use crate::device::{NebularDevice, validate_boot_image, validate_ram_firmware};
 use crate::error::invalid;
+use crate::protocol::InfoPayload;
 use crate::{Error, Result, SwsTransport};
 
 pub const FLASH_SIZE: usize = 0x80000;
@@ -36,18 +37,32 @@ pub struct Verification {
 }
 
 pub struct Flasher<'a> {
-    port: Option<&'a str>,
+    open_transport: Box<dyn Fn() -> Result<SwsTransport> + Send + Sync + 'a>,
     ram_firmware: &'a [u8],
 }
 
 impl<'a> Flasher<'a> {
     pub fn new(port: Option<&'a str>, ram_firmware: &'a [u8]) -> Self {
-        Self { port, ram_firmware }
+        Self::with_transport_opener(ram_firmware, move || SwsTransport::open(port))
+    }
+
+    pub fn with_transport_opener(
+        ram_firmware: &'a [u8],
+        open_transport: impl Fn() -> Result<SwsTransport> + Send + Sync + 'a,
+    ) -> Self {
+        Self {
+            open_transport: Box::new(open_transport),
+            ram_firmware,
+        }
     }
 
     pub fn backup(&self, destination: &Path) -> Result<(PathBuf, BackupManifest)> {
         let manifest_path = destination.with_extension("json");
-        if destination == manifest_path
+        if destination.file_name().is_none()
+            || destination == manifest_path
+            || destination
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
             || destination.try_exists()?
             || manifest_path.try_exists()?
         {
@@ -55,13 +70,9 @@ impl<'a> Flasher<'a> {
                 "backup requires unused, distinct binary and .json paths",
             ));
         }
-        let mut device = match NebularDevice::connect(self.port) {
-            Ok(device) => device,
-            Err(Error::Timeout(_)) => NebularDevice::ram_boot(self.port, self.ram_firmware)?,
-            Err(error) => return Err(error),
-        };
+        let device = self.boot_ram_firmware()?;
         let info = device.info().clone();
-        let bytes = read_flash(&mut device, 0, FLASH_SIZE)?;
+        let bytes = read_flash_and_reset(device, FLASH_SIZE)?;
         let manifest = BackupManifest {
             size: bytes.len(),
             sha256: sha256(&bytes),
@@ -78,33 +89,16 @@ impl<'a> Flasher<'a> {
 
     pub fn flash(&self, image: &[u8], confirmed: bool) -> Result<Verification> {
         if !confirmed {
-            return Err(invalid("permanent flash requires --confirm-flash"));
+            return Err(invalid("permanent flash requires explicit confirmation"));
         }
         validate_flash_image(image)?;
-        let mut sws = if self.ram_firmware.is_empty() {
-            let mut sws = SwsTransport::open(self.port)?;
-            sws.activate()?;
-            sws.check_register_uart()?;
-            sws
-        } else {
-            let device = NebularDevice::ram_boot(self.port, self.ram_firmware)?;
-            let mut sws = device.into_transport();
-            sws.activate()?;
-            sws
-        };
+        let device = self.boot_for_programming()?;
+        let mut sws = device.into_transport();
+        sws.activate()?;
         program(&mut sws, image, FlashWritePolicy::Firmware)?;
-        let mut device = if self.ram_firmware.is_empty() {
-            sws.reset()?;
-            sleep(Duration::from_millis(300));
-            NebularDevice::connect_transport(sws)?
-        } else {
-            NebularDevice::ram_boot_transport(sws, self.ram_firmware)?
-        };
-        let readback = read_flash(&mut device, 0, image.len())?;
+        let device = NebularDevice::ram_boot_transport(sws, self.ram_firmware)?;
+        let readback = read_flash_and_reset(device, image.len())?;
         let digest = verify_sha(image, &readback)?;
-        if !self.ram_firmware.is_empty() {
-            device.into_transport().reset()?;
-        }
         Ok(Verification {
             written: image.len(),
             verified: readback.len(),
@@ -119,8 +113,29 @@ impl<'a> Flasher<'a> {
         include_factory: bool,
         confirmed: bool,
     ) -> Result<Verification> {
+        self.restore_from_backup(backup, expected_sha256, false, include_factory, confirmed)
+    }
+
+    /// Restore a backup with no source digest, still verifying the full flash after writing.
+    pub fn restore_without_backup_digest(
+        &self,
+        backup: &[u8],
+        include_factory: bool,
+        confirmed: bool,
+    ) -> Result<Verification> {
+        self.restore_from_backup(backup, None, true, include_factory, confirmed)
+    }
+
+    fn restore_from_backup(
+        &self,
+        backup: &[u8],
+        expected_sha256: Option<&str>,
+        allow_missing_digest: bool,
+        include_factory: bool,
+        confirmed: bool,
+    ) -> Result<Verification> {
         if !confirmed {
-            return Err(invalid("restoring flash requires --confirm-restore"));
+            return Err(invalid("restoring flash requires explicit confirmation"));
         }
         if backup.len() != FLASH_SIZE {
             return Err(invalid("restore requires exactly 512 KiB"));
@@ -128,9 +143,10 @@ impl<'a> Flasher<'a> {
         if let Some(expected) = expected_sha256 {
             validate_sha256(expected)?;
             check_sha(expected, &sha256(backup))?;
+        } else if !allow_missing_digest {
+            return Err(invalid("restore requires an expected backup SHA-256"));
         }
-        validate_ram_firmware(self.ram_firmware)?;
-        let mut device = NebularDevice::ram_boot(self.port, self.ram_firmware)?;
+        let mut device = self.boot_for_programming()?;
         let write_end = if include_factory {
             FLASH_SIZE
         } else {
@@ -138,11 +154,13 @@ impl<'a> Flasher<'a> {
         };
         let mut expected = backup[..write_end].to_vec();
         if !include_factory {
-            expected.extend(read_flash(
-                &mut device,
-                FACTORY_START,
-                FLASH_SIZE - FACTORY_START,
-            )?);
+            match read_flash(&mut device, FACTORY_START, FLASH_SIZE - FACTORY_START) {
+                Ok(tail) => expected.extend(tail),
+                Err(error) => {
+                    let _ = device.into_transport().reset();
+                    return Err(error);
+                }
+            }
         }
         let mut sws = device.into_transport();
         sws.activate()?;
@@ -151,26 +169,41 @@ impl<'a> Flasher<'a> {
             &backup[..write_end],
             FlashWritePolicy::Restore { include_factory },
         )?;
-        let mut device = NebularDevice::ram_boot_transport(sws, self.ram_firmware)?;
-        let readback = read_flash(&mut device, 0, FLASH_SIZE)?;
+        let device = NebularDevice::ram_boot_transport(sws, self.ram_firmware)?;
+        let readback = read_flash_and_reset(device, FLASH_SIZE)?;
         let digest = verify_sha(&expected, &readback)?;
-        device.into_transport().reset()?;
         Ok(Verification {
             written: write_end,
             verified: readback.len(),
             sha256: digest,
         })
     }
+
+    fn boot_ram_firmware(&self) -> Result<NebularDevice> {
+        validate_ram_firmware(self.ram_firmware)?;
+        NebularDevice::ram_boot_transport((self.open_transport)()?, self.ram_firmware)
+    }
+
+    fn boot_for_programming(&self) -> Result<NebularDevice> {
+        let device = self.boot_ram_firmware()?;
+        if let Err(error) = validate_flash_identity(device.info()) {
+            let _ = device.into_transport().reset();
+            return Err(error);
+        }
+        Ok(device)
+    }
 }
 
 pub fn validate_flash_image(image: &[u8]) -> Result<()> {
-    if image.is_empty() {
-        return Err(Error::FirmwareUnavailable("flash"));
-    }
-    if !(32..FIRMWARE_END).contains(&image.len()) || image.get(8..12) != Some(b"KNLT") {
-        return Err(invalid(
-            "flash image needs KNLT at offset 8 and must be 32..61439 bytes",
-        ));
+    validate_boot_image(image, "flash", FIRMWARE_END)
+}
+
+fn validate_flash_identity(info: &InfoPayload) -> Result<()> {
+    let [manufacturer, kind, capacity] = info.jedec;
+    if matches!(manufacturer, 0 | 0xff) || capacity != 0x13 {
+        return Err(invalid(format!(
+            "programming requires 512 KiB SPI flash, found JEDEC {manufacturer:02x} {kind:02x} {capacity:02x}"
+        )));
     }
     Ok(())
 }
@@ -255,7 +288,7 @@ fn erase_sector(sws: &mut SwsTransport, policy: FlashWritePolicy, address: usize
         sws.write(0x0c, &[byte])?;
     }
     sws.write(0x0c, &[low, 1])?;
-    sleep(Duration::from_millis(300));
+    sleep(Duration::from_millis(450));
     Ok(())
 }
 
@@ -291,6 +324,14 @@ fn read_flash(device: &mut NebularDevice, start: usize, len: usize) -> Result<Ve
         let block_len = (len - offset).min(PAGE_SIZE);
         bytes.extend(device.flash_read((start + offset) as u32, block_len as u16)?);
     }
+    Ok(bytes)
+}
+
+fn read_flash_and_reset(mut device: NebularDevice, len: usize) -> Result<Vec<u8>> {
+    let bytes = read_flash(&mut device, 0, len);
+    let reset = device.into_transport().reset();
+    let bytes = bytes?;
+    reset?;
     Ok(bytes)
 }
 
@@ -376,9 +417,13 @@ mod tests {
 
     #[test]
     fn flash_image_constraints_and_confirmation() {
-        let mut image = vec![0; FIRMWARE_END - 1];
+        let mut image = vec![0; FIRMWARE_END];
         assert!(validate_flash_image(&image).is_err());
         image[8..12].copy_from_slice(b"KNLT");
+        assert!(validate_flash_image(&image).is_err());
+        let load = 0x0088_0000 + (image.len().div_ceil(256) * 16) as u32;
+        image[12..16].copy_from_slice(&load.to_le_bytes());
+        image[24..28].copy_from_slice(&(FIRMWARE_END as u32).to_le_bytes());
         assert!(validate_flash_image(&image).is_ok());
         image.push(0);
         assert!(validate_flash_image(&image).is_err());

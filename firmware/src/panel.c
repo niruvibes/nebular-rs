@@ -26,6 +26,7 @@ static uint8_t custom_lut[LUT_SIZE];
 static uint8_t border_control;
 /* This survives a LUT selection change until a masked waveform is loaded. */
 static bool otp_planes_valid;
+static bool prev_bw_valid;
 
 static void panel_byte(uint8_t value, bool data)
 {
@@ -61,8 +62,9 @@ static void cmd_data(uint8_t command, uint8_t value)
 static uint8_t panel_read(void)
 {
     uint8_t value = 0;
-    reg_gpio_oen(PANEL_MOSI) |= PANEL_MOSI & 0xff;
-    reg_gpio_ie(PANEL_MOSI) |= PANEL_MOSI & 0xff;
+    uint8_t mask = PANEL_MOSI & 0xff;
+    reg_gpio_oen(PANEL_MOSI) |= mask;
+    analog_write(AREG_GPIO_PB_IE, analog_read(AREG_GPIO_PB_IE) | mask);
     pin_write(PANEL_DC, true);
     pin_write(PANEL_CS, false);
     for (unsigned int i = 0; i < 8; ++i) {
@@ -70,11 +72,11 @@ static uint8_t panel_read(void)
         delay_cycles(8);
         pin_write(PANEL_CLK, true);
         delay_cycles(8);
-        value = (value << 1) | !!(reg_gpio_in(PANEL_MOSI) & (PANEL_MOSI & 0xff));
+        value = (value << 1) | !!(reg_gpio_in(PANEL_MOSI) & mask);
     }
     pin_write(PANEL_CS, true);
-    reg_gpio_oen(PANEL_MOSI) &= ~(PANEL_MOSI & 0xff);
-    reg_gpio_ie(PANEL_MOSI) &= ~(PANEL_MOSI & 0xff);
+    analog_write(AREG_GPIO_PB_IE, analog_read(AREG_GPIO_PB_IE) & (uint8_t)~mask);
+    reg_gpio_oen(PANEL_MOSI) &= (uint8_t)~mask;
     return value;
 }
 
@@ -105,6 +107,11 @@ static bool wait_idle(uint32_t start, uint32_t timeout_ms, bool observed_busy)
 
 static void power_off(void)
 {
+    pin_write(PANEL_RESET, false);
+    pin_write(PANEL_DC, false);
+    pin_write(PANEL_CS, false);
+    pin_write(PANEL_CLK, false);
+    pin_write(PANEL_MOSI, false);
     pin_write(PANEL_ENABLE, true);
     panel_state.awake = 0;
     panel_state.partial_active = 0;
@@ -115,6 +122,7 @@ void panel_init(void)
 {
     pin_output(PANEL_ENABLE, true);
     border_control = 0x80;
+    prev_bw_valid = false;
 }
 
 static Status factory_init(bool hardware_reset)
@@ -127,7 +135,7 @@ static Status factory_init(bool hardware_reset)
         pin_output(PANEL_MOSI, false);
         reg_gpio_func(PANEL_BUSY) |= PANEL_BUSY & 0xff;
         reg_gpio_oen(PANEL_BUSY) |= PANEL_BUSY & 0xff;
-        reg_gpio_ie(PANEL_BUSY) |= PANEL_BUSY & 0xff;
+        reg_gpio_pa_ie |= PANEL_BUSY & 0xff;
         pin_write(PANEL_ENABLE, false);
         delay_ms(10);
         pin_write(PANEL_RESET, false);
@@ -170,6 +178,7 @@ void panel_sleep(void)
 {
     if (panel_state.awake) {
         cmd_data(0x10, 0x01);
+        delay_ms(10);
     }
     power_off();
 }
@@ -190,7 +199,8 @@ static void select_window(const PanelWindow *window)
 
 Status panel_inspect(uint8_t *out)
 {
-    if (!panel_state.awake) {
+    bool was_awake = panel_state.awake;
+    if (!was_awake) {
         Status status = panel_wake();
         if (status != STATUS_OK) {
             return status;
@@ -199,14 +209,16 @@ Status panel_inspect(uint8_t *out)
     read_register(0x2d, out, 11);
     read_register(0x2e, out + 11, 30);
     read_register(0x1b, panel_state.temp_raw, sizeof(panel_state.temp_raw));
-    out[41] = panel_state.temp_raw[0];
-    out[42] = panel_state.temp_raw[1];
+    put_le16(out + 41, ((uint16_t)panel_state.temp_raw[0] << 8) | panel_state.temp_raw[1]);
     select_window(&full_window);
     cmd_data(0x41, 0x00);
     cmd(0x27);
     panel_read(); /* The first byte is dummy data. */
     for (unsigned int i = 0; i < 32; ++i) {
         out[43 + i] = panel_read();
+    }
+    if (!was_awake) {
+        panel_sleep();
     }
     return STATUS_OK;
 }
@@ -290,6 +302,19 @@ Status panel_refresh(uint8_t mode, const PanelWindow *window, bool full_mask,
                      bool keep_awake, uint32_t *refresh_ms)
 {
     bool partial = mode == OP_PARTIAL_BW_REFRESH || mode == OP_FAST_BW_FULL;
+    if (partial) {
+        if (!full_mask && !prev_bw_valid) {
+            return STATUS_ERR_PANEL_STATE;
+        }
+        const volatile uint8_t *red = FB_CURR + PLANE_SIZE;
+        for (unsigned int row = window->c; row <= window->d; ++row) {
+            for (unsigned int col = window->a; col <= window->b; ++col) {
+                if (red[row * PANEL_COL_BYTES + col]) {
+                    return STATUS_ERR_PANEL_STATE;
+                }
+            }
+        }
+    }
     bool restore_planes = !partial && (mode != OP_REGION_REFRESH || !otp_planes_valid);
     if (!panel_state.awake || restore_planes) {
         Status status = factory_init(false);
@@ -307,8 +332,7 @@ Status panel_refresh(uint8_t mode, const PanelWindow *window, bool full_mask,
         if (restore_planes) {
             write_otp_plane(0x24, FB_CURR, &full_window);
             write_otp_plane(0x26, FB_CURR + PLANE_SIZE, &full_window);
-        }
-        if (mode == OP_REGION_REFRESH) {
+        } else if (mode == OP_REGION_REFRESH) {
             write_otp_plane(0x24, FB_CURR, window);
             write_otp_plane(0x26, FB_CURR + PLANE_SIZE, window);
         }
@@ -319,11 +343,16 @@ Status panel_refresh(uint8_t mode, const PanelWindow *window, bool full_mask,
     cmd(0x20);
     uint32_t start = SYS_TICK;
     if (!wait_idle(start, 45000, false)) {
+        prev_bw_valid = false;
         power_off();
         return STATUS_ERR_TIMEOUT;
     }
     *refresh_ms = uptime_ms() - start_ms;
     remember_bw(restore_planes ? &full_window : window);
+    if (!partial || (full_mask && window->a == 0 && window->b == PANEL_COL_BYTES - 1
+                     && window->c == 0 && window->d == PANEL_ROWS - 1)) {
+        prev_bw_valid = true;
+    }
     if (partial) {
         if (panel_state.partial_count < 0xffff) {
             ++panel_state.partial_count;

@@ -13,7 +13,7 @@ use nebular_rs::{
     Canvas, DitherMode, EMBEDDED_FW_FLASH, EMBEDDED_FW_RAM_SAFE, FitMode, Flasher, Framebuffer,
     NebularDevice, Rotation, SwsTransport,
     device::{Config, PanelInspection, RefreshMode, SlotLoadMode},
-    flasher::BackupManifest,
+    flasher::{BackupManifest, FLASH_SIZE},
     image::{Color, FrameMirror, HEIGHT, Rect, TextFont, WIDTH, Window},
     lut::{DEFAULT_BORDER, FrameRate, Lut227, LutBuilder, Polarity},
     protocol::{InfoPayload, RefreshResult, temperature_c},
@@ -78,8 +78,8 @@ enum Command {
         #[arg(long, num_args = 4, value_names = ["X", "Y", "W", "H"], required = true)]
         rect: Vec<u32>,
         #[command(flatten)]
-        render: Render,
-        #[arg(long, value_enum, conflicts_with_all = ["image", "text", "planes"])]
+        render: ImageRender,
+        #[arg(long, value_enum, conflicts_with_all = ["image", "text"])]
         fill: Option<Color>,
         #[arg(long, value_enum, default_value = "partial")]
         mode: PatchMode,
@@ -173,6 +173,9 @@ enum Command {
         backup: PathBuf,
         #[arg(long)]
         sha256: Option<String>,
+        /// Accept a backup without a supplied SHA-256 digest.
+        #[arg(long)]
+        allow_unverified: bool,
         #[arg(long)]
         include_factory_sectors: bool,
         #[arg(long)]
@@ -297,13 +300,43 @@ enum Switch {
 
 #[derive(Args)]
 struct Render {
-    #[arg(long, conflicts_with_all = ["text", "planes"])]
-    image: Option<PathBuf>,
-    #[arg(long, conflicts_with = "planes")]
-    text: Option<String>,
+    #[command(flatten)]
+    image_render: ImageRender,
     /// Use previously packed 17,664-byte image planes.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["image", "text"])]
     planes: Option<PathBuf>,
+}
+impl Render {
+    fn specified(&self) -> bool {
+        self.image_render.image.is_some()
+            || self.image_render.text.is_some()
+            || self.planes.is_some()
+    }
+
+    fn frame(&self) -> Result<Framebuffer> {
+        if let Some(path) = &self.planes {
+            return Ok(Framebuffer::from_bytes(&read(path)?)?);
+        }
+        let render = &self.image_render;
+        let canvas = if let Some(path) = &render.image {
+            Canvas::load(path, WIDTH, HEIGHT, render.fit, render.rotate)
+                .with_context(|| format!("rendering {}", path.display()))?
+        } else {
+            Canvas::test_card_with_font(
+                render.text.as_deref().unwrap_or("HELLO NEBULAR"),
+                &render.font()?,
+            )
+        };
+        Ok(Framebuffer::from_canvas(&canvas, render.dither)?)
+    }
+}
+
+#[derive(Args)]
+struct ImageRender {
+    #[arg(long, conflicts_with = "text")]
+    image: Option<PathBuf>,
+    #[arg(long)]
+    text: Option<String>,
     #[arg(long, value_enum, default_value = "threshold")]
     dither: DitherMode,
     #[arg(long, value_enum, default_value = "contain")]
@@ -313,37 +346,14 @@ struct Render {
     #[arg(long)]
     font: Option<PathBuf>,
 }
-impl Render {
-    fn specified(&self) -> bool {
-        self.image.is_some() || self.text.is_some() || self.planes.is_some()
-    }
-
+impl ImageRender {
     fn font(&self) -> Result<TextFont> {
         self.font
             .as_ref()
             .map_or_else(|| Ok(TextFont::default()), |path| Ok(TextFont::load(path)?))
     }
 
-    fn frame(&self) -> Result<Framebuffer> {
-        if let Some(path) = &self.planes {
-            return Ok(Framebuffer::from_bytes(&read(path)?)?);
-        }
-        let canvas = if let Some(path) = &self.image {
-            Canvas::load(path, WIDTH, HEIGHT, self.fit, self.rotate)
-                .with_context(|| format!("rendering {}", path.display()))?
-        } else {
-            Canvas::test_card_with_font(
-                self.text.as_deref().unwrap_or("HELLO NEBULAR"),
-                &self.font()?,
-            )
-        };
-        Ok(Framebuffer::from_canvas(&canvas, self.dither)?)
-    }
-
     fn tile(&self, rect: Rect, fill: Option<Color>) -> Result<Canvas> {
-        if self.planes.is_some() {
-            bail!("patch accepts --image, --text or --fill");
-        }
         if let Some(path) = &self.image {
             return Canvas::load(path, rect.width, rect.height, self.fit, self.rotate)
                 .with_context(|| format!("rendering {}", path.display()));
@@ -407,8 +417,11 @@ impl Connection<'_> {
             .then_some(mirror))
     }
 
-    fn invalidate(&self, device: &NebularDevice) -> Result<()> {
-        let path = self.cache_path(device.port());
+    fn invalidate(&self, port: &str) -> Result<()> {
+        if self.no_state {
+            return Ok(());
+        }
+        let path = self.cache_path(port);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -435,6 +448,7 @@ impl Connection<'_> {
                 .open(&temp)?;
             file.write_all(&data)?;
             file.sync_all()?;
+            drop(file);
             fs::rename(&temp, &path)?;
             Ok(())
         };
@@ -452,7 +466,7 @@ impl Connection<'_> {
         mode: RefreshMode,
         keep_awake: bool,
     ) -> Result<()> {
-        self.invalidate(device)?;
+        self.invalidate(device.port())?;
         let result = device.refresh(frame, mode, keep_awake)?;
         print_refresh(result);
         self.record(device, frame, result.partial_count)
@@ -485,7 +499,7 @@ fn main() -> Result<()> {
                 .transpose()?;
             let firmware = firmware_bytes(firmware.as_deref(), EMBEDDED_FW_RAM_SAFE)?;
             let mut device = NebularDevice::ram_boot(connection.port, &firmware)?;
-            connection.invalidate(&device)?;
+            connection.invalidate(device.port())?;
             with_progress(&mut device);
             print_info(device.info());
             if let Some(frame) = image {
@@ -576,7 +590,7 @@ fn main() -> Result<()> {
             if matches!(mode, RefreshMode::Clean) {
                 connection.refresh(&mut device, patch.frame(), mode, keep_awake)?;
             } else {
-                connection.invalidate(&device)?;
+                connection.invalidate(device.port())?;
                 let bytes: usize = patch.ranges().iter().map(std::ops::Range::len).sum();
                 let result = device.refresh_patch(&patch, mode, keep_awake)?;
                 println!("Transferred {bytes} framebuffer bytes");
@@ -600,7 +614,7 @@ fn main() -> Result<()> {
                     "clear without --fast to remove existing red"
                 );
             }
-            connection.invalidate(&device)?;
+            connection.invalidate(device.port())?;
             let result = device.clear(color, fast, keep_awake)?;
             print_refresh(result);
             connection.record(&device, &Framebuffer::filled(color), result.partial_count)?;
@@ -704,28 +718,45 @@ fn main() -> Result<()> {
         Command::Restore {
             backup,
             sha256,
+            allow_unverified,
             include_factory_sectors,
             confirm_restore,
             ram_firmware,
         } => {
             ensure!(confirm_restore, "restore requires --confirm-restore");
+            let manifest_path = backup.with_extension("json");
             let sha256 = if sha256.is_none()
-                && backup.with_extension("json") != backup
-                && backup.with_extension("json").try_exists()?
+                && !backup
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                && manifest_path.try_exists()?
             {
-                let manifest: BackupManifest =
-                    serde_json::from_slice(&read(&backup.with_extension("json"))?)?;
+                let manifest: BackupManifest = serde_json::from_slice(&read(&manifest_path)?)?;
                 Some(manifest.sha256)
             } else {
                 sha256
             };
+            ensure!(
+                sha256.is_some() || allow_unverified,
+                "restore requires a backup SHA-256 manifest or --sha256. Use --allow-unverified to restore without a digest"
+            );
             let ram = firmware_bytes(ram_firmware.as_deref(), EMBEDDED_FW_RAM_SAFE)?;
-            let result = Flasher::new(connection.port, &ram).restore(
-                &read(&backup)?,
-                sha256.as_deref(),
-                include_factory_sectors,
-                confirm_restore,
-            )?;
+            let flasher = Flasher::new(connection.port, &ram);
+            let bytes = read(&backup)?;
+            let result = if let Some(expected) = sha256.as_deref() {
+                flasher.restore(
+                    &bytes,
+                    Some(expected),
+                    include_factory_sectors,
+                    confirm_restore,
+                )?
+            } else {
+                flasher.restore_without_backup_digest(
+                    &bytes,
+                    include_factory_sectors,
+                    confirm_restore,
+                )?
+            };
             println!(
                 "Restored {} bytes, verified {} bytes (SHA-256 {})",
                 result.written, result.verified, result.sha256
@@ -733,7 +764,7 @@ fn main() -> Result<()> {
         }
         Command::Reboot => {
             let mut device = connection.connect()?;
-            connection.invalidate(&device)?;
+            connection.invalidate(device.port())?;
             device.reboot()?;
         }
         Command::RenderPreview { render, output } => {
@@ -774,7 +805,7 @@ fn main() -> Result<()> {
             output,
         } => {
             ensure!(
-                length > 0 && u64::from(address).saturating_add(length as u64) <= 0x80000,
+                length > 0 && u64::from(address).saturating_add(length as u64) <= FLASH_SIZE as u64,
                 "flash read range must fit inside 512 KiB"
             );
             let mut device = connection.connect()?;
@@ -837,7 +868,7 @@ fn slots(connection: &Connection<'_>, command: SlotCommand) -> Result<()> {
                 !device.info().ram_safe(),
                 "slot save requires flash-resident firmware"
             );
-            connection.invalidate(&device)?;
+            connection.invalidate(device.port())?;
             device.save_slot(slot, flags, &name, &frame)?;
             println!("Saved slot {slot}");
         }
@@ -853,7 +884,7 @@ fn slots(connection: &Connection<'_>, command: SlotCommand) -> Result<()> {
                 SlotMode::FastBwDiff => SlotLoadMode::FastBwDiff,
             };
             let mut device = connection.connect()?;
-            connection.invalidate(&device)?;
+            connection.invalidate(device.port())?;
             if let Some(result) = device.load_slot(slot, mode, keep_awake)? {
                 print_refresh(result);
             }
@@ -943,8 +974,8 @@ fn print_info(info: &InfoPayload) {
     print_temp(info.temp_raw);
     print_led(info.led_state);
     println!(
-        "Boot mode {}, slot {}, auto-clean limit {}, uptime ticks {}",
-        info.boot_mode, info.boot_slot, info.auto_clean_limit, info.uptime_ticks
+        "Boot mode {}, slot {}, auto-clean limit {}, uptime {} ms",
+        info.boot_mode, info.boot_slot, info.auto_clean_limit, info.uptime_ms
     );
 }
 
@@ -1030,11 +1061,30 @@ fn parse_byte(value: &str) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::Cli;
+    use super::{Cli, Connection, fs};
     use clap::CommandFactory;
 
     #[test]
     fn cli_arguments_are_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn no_state_skips_invalidation_of_existing_mirror() {
+        let path = std::env::temp_dir().join(format!(
+            "nebular-mirror-{:016x}.json",
+            rand::random::<u64>()
+        ));
+        fs::write(&path, b"existing mirror").unwrap();
+        let connection = Connection {
+            port: Some("mock"),
+            state: Some(&path),
+            no_state: true,
+        };
+        let result = connection
+            .invalidate("mock")
+            .and_then(|()| Ok(fs::read(&path)?));
+        let _ = fs::remove_file(&path);
+        assert_eq!(result.unwrap(), b"existing mirror");
     }
 }

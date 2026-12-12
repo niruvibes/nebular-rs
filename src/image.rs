@@ -16,7 +16,8 @@ pub const ROW_BYTES: usize = 23;
 pub const PLANE_LEN: usize = WIDTH as usize * ROW_BYTES;
 pub const FRAME_LEN: usize = PLANE_LEN * 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[repr(u8)]
 pub enum Color {
     White,
@@ -34,25 +35,27 @@ impl Color {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum DitherMode {
     #[default]
     Threshold,
-    #[value(name = "floyd-steinberg-bw")]
+    #[cfg_attr(feature = "cli", value(name = "floyd-steinberg-bw"))]
     FloydSteinbergBw,
-    #[value(name = "floyd-steinberg-bwr")]
+    #[cfg_attr(feature = "cli", value(name = "floyd-steinberg-bwr"))]
     FloydSteinbergBwr,
-    #[value(name = "atkinson-bw")]
+    #[cfg_attr(feature = "cli", value(name = "atkinson-bw"))]
     AtkinsonBw,
-    #[value(name = "atkinson-bwr")]
+    #[cfg_attr(feature = "cli", value(name = "atkinson-bwr"))]
     AtkinsonBwr,
-    #[value(name = "ordered-bayer4x4-bw")]
+    #[cfg_attr(feature = "cli", value(name = "ordered-bayer4x4-bw"))]
     OrderedBayer4x4Bw,
-    #[value(name = "ordered-bayer4x4-bwr")]
+    #[cfg_attr(feature = "cli", value(name = "ordered-bayer4x4-bwr"))]
     OrderedBayer4x4Bwr,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum FitMode {
     #[default]
     Contain,
@@ -61,16 +64,17 @@ pub enum FitMode {
     Center,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Rotation {
     #[default]
-    #[value(name = "0")]
+    #[cfg_attr(feature = "cli", value(name = "0"))]
     Deg0,
-    #[value(name = "90")]
+    #[cfg_attr(feature = "cli", value(name = "90"))]
     Deg90,
-    #[value(name = "180")]
+    #[cfg_attr(feature = "cli", value(name = "180"))]
     Deg180,
-    #[value(name = "270")]
+    #[cfg_attr(feature = "cli", value(name = "270"))]
     Deg270,
 }
 
@@ -317,8 +321,21 @@ impl Default for TextFont {
                 .unwrap_or_else(|| std::path::PathBuf::from("C:/Windows"))
                 .join("Fonts");
             ["arialbd.ttf", "segoeuib.ttf", "arial.ttf", "segoeui.ttf"]
-                .iter()
-                .find_map(|file| Self::load(fonts.join(file)).ok())
+                .into_iter()
+                .map(|file| fonts.join(file))
+                .chain(
+                    [
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                        "/System/Library/Fonts/Supplemental/Arial.ttf",
+                        "/Library/Fonts/Arial.ttf",
+                    ]
+                    .map(std::path::PathBuf::from),
+                )
+                .find_map(|file| Self::load(file).ok())
                 .unwrap_or(Self::Bitmap)
         })
         .clone()
@@ -334,10 +351,10 @@ impl TextFont {
 
     fn measure_line(&self, text: &str, size: f32) -> (f32, f32) {
         match self {
-            Self::Bitmap => (
-                text.chars().count() as f32 * (size / 8.0).max(1.0).floor() * 8.0,
-                size.max(8.0),
-            ),
+            Self::Bitmap => {
+                let glyph_height = (size / 8.0).max(1.0).floor() * 8.0;
+                (text.chars().count() as f32 * glyph_height, glyph_height)
+            }
             Self::Outline(font) => {
                 let scaled = font.as_scaled(size);
                 let width = text
@@ -422,14 +439,23 @@ impl Canvas {
         let source = match fit {
             FitMode::Stretch => imageops::resize(&rgb, width, height, FilterType::Lanczos3),
             FitMode::Center => rgb,
-            FitMode::Cover | FitMode::Contain => {
+            FitMode::Cover => {
+                let crop_w = (u64::from(source_h) * u64::from(width))
+                    .div_ceil(u64::from(height))
+                    .min(u64::from(source_w)) as u32;
+                let crop_h = (u64::from(source_w) * u64::from(height))
+                    .div_ceil(u64::from(width))
+                    .min(u64::from(source_h)) as u32;
+                // Round both crop edges outward to preserve the center for tiny images.
+                let x = (source_w - crop_w) / 2;
+                let y = (source_h - crop_h) / 2;
+                let cropped = imageops::crop_imm(&rgb, x, y, source_w - 2 * x, source_h - 2 * y);
+                imageops::resize(&cropped.to_image(), width, height, FilterType::Lanczos3)
+            }
+            FitMode::Contain => {
                 let sx = width as f64 / source_w as f64;
                 let sy = height as f64 / source_h as f64;
-                let scale = if fit == FitMode::Cover {
-                    sx.max(sy)
-                } else {
-                    sx.min(sy)
-                };
+                let scale = sx.min(sy);
                 let scaled = |size| (f64::from(size) * scale).round().max(1.0) as u32;
                 imageops::resize(
                     &rgb,
@@ -576,8 +602,8 @@ impl Canvas {
                             let bounds = outline.px_bounds();
                             outline.draw(|gx, gy, coverage| {
                                 self.blend_pixel(
-                                    bounds.min.x as i32 + gx as i32,
-                                    bounds.min.y as i32 + gy as i32,
+                                    (bounds.min.x as i32).saturating_add(gx as i32),
+                                    (bounds.min.y as i32).saturating_add(gy as i32),
                                     color,
                                     (255.0 * coverage) as u8,
                                 );
@@ -601,7 +627,7 @@ impl Canvas {
                                 if bits & (1 << col) != 0 {
                                     self.fill_rect(
                                         cursor.saturating_add((col * scale) as i32),
-                                        top as i32 + (row as u32 * scale) as i32,
+                                        (top as i32).saturating_add((row as u32 * scale) as i32),
                                         scale,
                                         scale,
                                         color,

@@ -2,6 +2,8 @@
 name = "nebular-rs"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+license = "MIT"
 description = "Wired host tools for the Hanshow Nebular-350R-N E3HG"
 
 [lib]
@@ -10,11 +12,16 @@ name = "nebular_rs"
 [[bin]]
 name = "nebular"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:anyhow"]
 
 [dependencies]
 ab_glyph = "0.2"
-anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+anyhow = { version = "1", optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
 crc32fast = "1"
 font8x8 = "0.3"
 hex = "0.4"

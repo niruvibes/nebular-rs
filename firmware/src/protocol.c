@@ -100,9 +100,9 @@ void reply(uint32_t seq, uint16_t op, Status status, const uint8_t *data, uint16
     }
 }
 
-void request_read(Request *request, uint32_t seq)
+void request_read(Request *request)
 {
-    request->seq = seq;
+    request->seq = MAILBOX_RAM[2];
     request->op = MAILBOX_RAM[3];
     for (unsigned int i = 0; i < 4; ++i) {
         request->args[i] = MAILBOX_RAM[4 + i];
@@ -115,19 +115,18 @@ void request_read(Request *request, uint32_t seq)
 
 bool request_crc_valid(const Request *request)
 {
-    uint32_t crc = crc32_word(CRC32_INIT, request->op);
+    uint32_t crc = crc32_word(CRC32_INIT, request->seq);
+    crc = crc32_word(crc, request->op);
     for (unsigned int i = 0; i < 4; ++i) {
         crc = crc32_word(crc, request->args[i]);
     }
+    crc = crc32_bytes(crc, request->extra, sizeof(request->extra));
     if ((request->op >= OP_FULL_REFRESH && request->op <= OP_CLEAN_REFRESH)
         || request->op == OP_SLOT_SAVE) {
         crc = crc32_bytes(crc, FB_CURR, FRAME_SIZE);
     }
     if (request->op == OP_SET_LUT && request->args[1] == 0) {
         crc = crc32_bytes(crc, LUT_RAM, LUT_CRC_SIZE);
-    }
-    if (request->op == OP_SLOT_SAVE) {
-        crc = crc32_bytes(crc, request->extra, sizeof(request->extra));
     }
     return ~crc == request->crc;
 }

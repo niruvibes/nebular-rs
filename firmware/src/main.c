@@ -4,6 +4,7 @@ static uint8_t chip_id[4];
 static uint8_t led_state;
 static Config config;
 static uint32_t current_seq;
+static uint8_t current_doorbell;
 
 static void info_payload(uint8_t *out)
 {
@@ -60,11 +61,13 @@ static Status refresh_region(const Request *request, uint8_t *out, uint16_t *siz
         return STATUS_ERR_BAD_ARG;
     }
     PanelWindow window = {args[0], args[1], args[2], args[3]};
-    bool flag = request->extra[0] & 1;
     if (request->op == OP_REGION_REFRESH) {
-        return refresh(OP_REGION_REFRESH, &window, false, flag || panel_state.awake, out, size);
+        bool flag = (request->extra[0] & 1) != 0;
+        return refresh(OP_REGION_REFRESH, &window, false, flag, out, size);
     }
-    return refresh(OP_PARTIAL_BW_REFRESH, &window, flag, true, out, size);
+    bool full_mask = (request->extra[0] & 1) != 0;
+    bool keep_awake = (request->extra[0] & 2) != 0;
+    return refresh(OP_PARTIAL_BW_REFRESH, &window, full_mask, keep_awake, out, size);
 }
 
 static Status clear_screen(uint32_t color, uint32_t flags, uint8_t *out, uint16_t *size)
@@ -93,8 +96,12 @@ static Status load_slot(const uint32_t *args, uint8_t *out, uint16_t *size)
     return refresh(mode, &full_window, args[1] == 2, args[2], out, size);
 }
 
-static Status execute(const Request *request, uint8_t *out, uint16_t *size)
+static Status execute(const Request *request, uint8_t expected_doorbell,
+                      uint8_t *out, uint16_t *size)
 {
+    if (!request_crc_valid(request) || *MAILBOX_DOORBELL != expected_doorbell) {
+        return STATUS_ERR_CRC;
+    }
     const uint32_t *args = request->args;
 
 #if RAM_ONLY_SAFE
@@ -102,10 +109,6 @@ static Status execute(const Request *request, uint8_t *out, uint16_t *size)
         return STATUS_RAM_SAFE_MODE;
     }
 #endif
-    if (!request_crc_valid(request) || MAILBOX_RAM[2] != request->seq) {
-        return STATUS_ERR_CRC;
-    }
-
     switch (request->op) {
     case OP_PING:
         info_payload(out);
@@ -117,8 +120,11 @@ static Status execute(const Request *request, uint8_t *out, uint16_t *size)
     case OP_REGION_REFRESH:
     case OP_PARTIAL_BW_REFRESH:
         return refresh_region(request, out, size);
-    case OP_FAST_BW_FULL:
-        return refresh(OP_FAST_BW_FULL, &full_window, args[0] & 1, true, out, size);
+    case OP_FAST_BW_FULL: {
+        bool full_mask = (args[0] & 1) != 0;
+        bool keep_awake = (args[0] & 2) != 0;
+        return refresh(OP_FAST_BW_FULL, &full_window, full_mask, keep_awake, out, size);
+    }
     case OP_CLEAR_SCREEN:
         return clear_screen(args[0], args[1], out, size);
     case OP_SET_LUT:
@@ -183,11 +189,12 @@ int main(void)
     uint32_t token = 0;
 #endif
     current_seq = MAILBOX_RAM[2];
+    current_doorbell = *MAILBOX_DOORBELL;
     MAILBOX_RAM[0] = 0;
     panel_init();
     flash_identify();
     for (unsigned int i = 0; i < sizeof(chip_id); ++i) {
-        chip_id[i] = REG_ADDR8(0x7c + i);
+        chip_id[i] = reg_chip_id_byte(i);
     }
     config_get(&config);
 
@@ -197,8 +204,12 @@ int main(void)
 
     if (!token) {
         uint32_t seed = crc32_bytes(CRC32_INIT, chip_id, sizeof(chip_id));
+        seed = crc32_bytes(seed, flash_identity.jedec, sizeof(flash_identity.jedec));
+        seed = crc32_bytes(seed, &flash_identity.status, sizeof(flash_identity.status));
         seed = crc32_word(seed, prev_token);
-        token = ~crc32_word(seed, SYS_TICK ^ flash_identity.status);
+        seed = crc32_bytes(seed, SCRATCH_RAM, 64);
+        seed = crc32_bytes(seed, FB_CURR, 64);
+        token = ~crc32_word(seed, SYS_TICK);
         if (!token || token == prev_token) {
             token = prev_token + 1;
             if (!token) {
@@ -211,8 +222,11 @@ int main(void)
 #if !RAM_ONLY_SAFE
     if (config.boot_mode == 1 && slot_load(config.boot_slot) == STATUS_OK) {
         uint32_t refresh_ms;
-        uint8_t mode = config.boot_refresh_mode == 0 ? OP_FULL_REFRESH : OP_FAST_BW_FULL;
-        panel_refresh(mode, &full_window, true, false, &refresh_ms);
+        if (config.boot_refresh_mode == 0
+            || panel_refresh(OP_FAST_BW_FULL, &full_window, true, false, &refresh_ms)
+               == STATUS_ERR_PANEL_STATE) {
+            panel_refresh(OP_FULL_REFRESH, &full_window, false, false, &refresh_ms);
+        }
     }
 #endif
 
@@ -224,20 +238,21 @@ int main(void)
     reply(current_seq, EVENT_BOOT, STATUS_OK, SCRATCH_RAM, 28);
     for (;;) {
         uptime_ms();
-        uint32_t next = MAILBOX_RAM[2];
-        if (next == current_seq) {
+        uint8_t next_db = *MAILBOX_DOORBELL;
+        if (next_db == current_doorbell) {
             continue;
         }
-        current_seq = next;
+        current_doorbell = next_db;
         Request request;
-        request_read(&request, next);
+        request_read(&request);
+        current_seq = request.seq;
         uint16_t size = 0;
-        Status status = execute(&request, SCRATCH_RAM, &size);
-        reply(next, request.op, status, SCRATCH_RAM, status == STATUS_OK ? size : 0);
+        Status status = execute(&request, next_db, SCRATCH_RAM, &size);
+        reply(current_seq, request.op, status, SCRATCH_RAM, status == STATUS_OK ? size : 0);
         if (request.op == OP_REBOOT && status == STATUS_OK) {
             uart_flush();
             delay_ms(10);
-            REG_ADDR8(0x6f) = 0x20;
+            reg_pwdn_ctrl = FLD_PWDN_CTRL_REBOOT;
             for (;;) {}
         }
     }

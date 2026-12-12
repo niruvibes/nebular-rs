@@ -228,7 +228,7 @@ static bool writable(uint32_t address, uint32_t size)
 {
     return address >= CONFIG_ADDRESS && address < FLASH_WRITE_END
            && size && size <= FLASH_WRITE_END - address
-           && flash_identity.jedec[0] == 0xeb && flash_identity.jedec[1] == 0x60
+           && flash_identity.jedec[0] != 0x00 && flash_identity.jedec[0] != 0xff
            && flash_identity.jedec[2] == 0x13;
 }
 
@@ -397,29 +397,6 @@ Status config_set(Config *config, const uint32_t *args)
     }
     *config = next;
     return STATUS_OK;
-}
-
-#else
-
-Status slot_save(uint32_t slot, uint32_t flags, const uint8_t *name)
-{
-    (void)slot;
-    (void)flags;
-    (void)name;
-    return STATUS_RAM_SAFE_MODE;
-}
-
-Status slot_erase(uint32_t slot)
-{
-    (void)slot;
-    return STATUS_RAM_SAFE_MODE;
-}
-
-Status config_set(Config *config, const uint32_t *args)
-{
-    (void)config;
-    (void)args;
-    return STATUS_RAM_SAFE_MODE;
 }
 
 #endif

@@ -1,10 +1,9 @@
 use crate::{Error, Result, error::protocol};
 
 pub const FB_CURR_SWS: u32 = 0x44000;
-pub const FB_PREV_BW_SWS: u32 = 0x48500;
 pub const LUT_RAM_SWS: u32 = 0x4a780;
 pub const MAILBOX_SWS: u32 = 0x4a880;
-pub const BOOT_MAGIC: u32 = 0x3142454e;
+pub const MAILBOX_DOORBELL_SWS: u32 = MAILBOX_SWS + 0x44;
 pub const EXTRA_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,12 +128,19 @@ impl PacketDecoder {
             if self.buffer.len() < 20 {
                 return None;
             }
-            let len = usize::from(word16(&self.buffer, 16));
-            if len > 640 {
+            let op = word16(&self.buffer, 12);
+            let status = Status::from(word16(&self.buffer, 14));
+            let len = word16(&self.buffer, 16);
+            let max_len = if status == Status::Ok {
+                max_payload_len(op)
+            } else {
+                0
+            };
+            if len > max_len {
                 self.buffer.drain(..1);
                 continue;
             }
-            let end = 20 + len;
+            let end = 20 + usize::from(len);
             if self.buffer.len() < end + 4 {
                 return None;
             }
@@ -146,8 +152,8 @@ impl PacketDecoder {
             let packet = Packet {
                 token: word32(&self.buffer, 4),
                 seq: word32(&self.buffer, 8),
-                op: word16(&self.buffer, 12),
-                status: word16(&self.buffer, 14).into(),
+                op,
+                status,
                 reserved: word16(&self.buffer, 18),
                 payload: self.buffer[20..end].to_vec(),
             };
@@ -157,39 +163,52 @@ impl PacketDecoder {
     }
 }
 
-/// The bytes covering op through extra. Write these before committing seq.
+fn max_payload_len(op: u16) -> u16 {
+    match op {
+        0x01 | 0x8000 => 28,     // PING and BOOT
+        0x02..=0x07 | 0x13 => 8, // Refresh, clear and slot load
+        0x0a | 0x8001 => 2,      // Wake and progress
+        0x0b => 75,              // Panel inspection
+        0x0c => 1,               // LED state
+        0x10 => 256,             // Flash read
+        0x11 => 16 * 40,         // Slot list
+        0x15 => 16,              // Configuration
+        _ => 0,
+    }
+}
+
+/// The request body from sequence through extra. Write it before ringing the doorbell.
 pub(crate) fn mailbox_body(
+    seq: u32,
     op: Op,
     args: [u32; 4],
-    covered: &[u8],
+    data: &[u8],
     extra: [u8; EXTRA_LEN],
-) -> [u8; 56] {
-    let mut body = [0; 56];
-    for (field, value) in body[..20]
+) -> [u8; 60] {
+    let mut body = [0; 60];
+    for (field, value) in body[..24]
         .as_chunks_mut::<4>()
         .0
         .iter_mut()
-        .zip([op as u32].into_iter().chain(args))
+        .zip([seq, op as u32].into_iter().chain(args))
     {
         field.copy_from_slice(&value.to_le_bytes());
     }
     let mut crc = crc32fast::Hasher::new();
-    crc.update(&body[..20]);
+    crc.update(&body[..24]);
+    crc.update(&extra);
     match op {
         Op::FullRefresh
         | Op::RegionRefresh
         | Op::PartialBwRefresh
         | Op::FastBwFull
         | Op::CleanRefresh
-        | Op::SlotSave => crc.update(covered),
-        Op::SetLut if args[1] == 0 => crc.update(covered),
+        | Op::SlotSave => crc.update(data),
+        Op::SetLut if args[1] == 0 => crc.update(data),
         _ => {}
     }
-    if op == Op::SlotSave {
-        crc.update(&extra);
-    }
-    body[20..24].copy_from_slice(&crc.finalize().to_le_bytes());
-    body[24..].copy_from_slice(&extra);
+    body[24..28].copy_from_slice(&crc.finalize().to_le_bytes());
+    body[28..].copy_from_slice(&extra);
     body
 }
 
@@ -229,7 +248,7 @@ pub struct InfoPayload {
     pub boot_mode: u8,
     pub boot_slot: u8,
     pub auto_clean_limit: u8,
-    pub uptime_ticks: u32,
+    pub uptime_ms: u32,
 }
 impl InfoPayload {
     pub fn parse(data: &[u8]) -> Result<Self> {
@@ -251,7 +270,7 @@ impl InfoPayload {
             boot_mode: data[20],
             boot_slot: data[21],
             auto_clean_limit: data[22],
-            uptime_ticks: word32(data, 24),
+            uptime_ms: word32(data, 24),
         })
     }
     pub fn ram_safe(&self) -> bool {
@@ -304,30 +323,50 @@ mod tests {
     fn mailbox_crc_coverage() {
         let frame = [0x55; 17_664];
         let extra = [0x66; 32];
-        for (op, args, source, include, with_extra) in [
-            (Op::ConfigSet, [1, 2, 3, 4], &frame[..], false, false),
-            (Op::SlotSave, [1, 2, 0, 0], &frame[..], true, true),
-            (
-                Op::PartialBwRefresh,
-                [0, 22, 0, 383],
-                &frame[..],
-                true,
-                false,
-            ),
-            (Op::SetLut, [60, 0, 0, 0], &frame[..228], true, false),
-            (Op::SetLut, [60, 1, 0, 0], &frame[..228], false, false),
+        for (op, data_len) in [
+            (Op::Ping, 0),
+            (Op::FullRefresh, frame.len()),
+            (Op::RegionRefresh, frame.len()),
+            (Op::PartialBwRefresh, frame.len()),
+            (Op::FastBwFull, frame.len()),
+            (Op::CleanRefresh, frame.len()),
+            (Op::ClearScreen, 0),
+            (Op::SetLut, 228),
+            (Op::PanelSleep, 0),
+            (Op::PanelWake, 0),
+            (Op::InspectPanel, 0),
+            (Op::SetLed, 0),
+            (Op::FlashRead, 0),
+            (Op::SlotList, 0),
+            (Op::SlotSave, frame.len()),
+            (Op::SlotLoad, 0),
+            (Op::SlotErase, 0),
+            (Op::ConfigGet, 0),
+            (Op::ConfigSet, 0),
+            (Op::Reboot, 0),
+            (Op::Boot, 0),
+            (Op::Progress, 0),
         ] {
-            let body = mailbox_body(op, args, source, extra);
-            let mut check = body[..20].to_vec();
-            if include {
-                check.extend_from_slice(source);
-            }
-            if with_extra {
+            for args in [[1, 0, 3, 4], [1, 1, 3, 4]] {
+                let len = if op == Op::SetLut && args[1] == 1 {
+                    0
+                } else {
+                    data_len
+                };
+                let source = &frame[..if op == Op::SetLut { 228 } else { frame.len() }];
+                let body = mailbox_body(7, op, args, source, extra);
+                let mut check = body[..24].to_vec();
                 check.extend_from_slice(&extra);
+                check.extend_from_slice(&source[..len]);
+                let crc = word32(&body, 24);
+                assert_eq!(crc, crc32fast::hash(&check), "{op:?}");
+                assert_ne!(crc, word32(&mailbox_body(8, op, args, source, extra), 24));
+                assert_ne!(crc, word32(&mailbox_body(7, op, args, source, [0; 32]), 24));
+                assert_eq!(&body[28..], &extra);
+                assert_eq!(word32(&body, 0), 7);
+                assert_eq!(word32(&body, 4), op as u32);
+                assert_eq!(word32(&body, 8), args[0]);
             }
-            assert_eq!(word32(&body, 20), crc32fast::hash(&check));
-            assert_eq!(&body[24..], &extra);
-            assert_eq!(word32(&body, 4), args[0]);
         }
     }
 }

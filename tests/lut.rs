@@ -1,5 +1,7 @@
 use nebular_rs::lut::{DEFAULT_BORDER, FrameRate, LUT_LEN, Lut227, LutBuilder, Polarity};
 
+mod support;
+
 #[test]
 fn default_waveform_matches_the_reference() {
     let lut = LutBuilder::default().build().unwrap();
@@ -15,10 +17,42 @@ fn default_waveform_matches_the_reference() {
     assert_eq!(lut.rate().hz(), 50.0);
     let ram = lut.ram_block();
     assert_eq!(&ram[..227], &expected);
-    assert_eq!(ram[227], 0x3c);
+    assert_eq!(ram[227], 0x80);
     assert_eq!(&ram[228..232], b"NLUT");
     assert_eq!(&ram[232..236], &crc32fast::hash(&ram[..228]).to_le_bytes());
     assert_eq!(&ram[236..], &[0; 20]);
+}
+
+#[test]
+fn load_binary_and_hex_luts() {
+    let dir = support::TestDir::new();
+    let path = dir.0.join("waveform");
+    let expected = LutBuilder::default().build().unwrap();
+    std::fs::write(&path, expected.as_bytes()).unwrap();
+    assert_eq!(Lut227::load(&path, DEFAULT_BORDER).unwrap(), expected);
+
+    let mut text = String::from("\u{feff}# custom waveform\n");
+    for chunk in expected.as_bytes().chunks(16) {
+        for byte in chunk {
+            text.push_str(&format!("0x{byte:02x}, "));
+        }
+        text.push_str("# end of row\n");
+    }
+    std::fs::write(&path, &text).unwrap();
+    assert_eq!(Lut227::load(&path, DEFAULT_BORDER).unwrap(), expected);
+
+    for (bad, message) in [
+        ("0xGG", "malformed hexadecimal"),
+        ("0xff, 00", "exactly 227 bytes"),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(
+            Lut227::load(&path, DEFAULT_BORDER)
+                .unwrap_err()
+                .to_string()
+                .contains(message)
+        );
+    }
 }
 
 #[test]

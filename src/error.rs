@@ -20,9 +20,9 @@ pub enum Error {
     Timeout(&'static str),
     #[error("device rejected {op:?}: {status}")]
     Device { op: Op, status: Status },
-    #[error("no CH343 adapter found; specify --port")]
+    #[error("no CH343 adapter found")]
     PortNotFound,
-    #[error("multiple CH343 adapters found ({0}); specify --port")]
+    #[error("multiple CH343 adapters found ({0})")]
     AmbiguousPort(String),
     #[error("embedded {0} firmware is unavailable; build the firmware or provide a binary")]
     FirmwareUnavailable(&'static str),

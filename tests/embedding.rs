@@ -13,6 +13,10 @@ fn build_exports_valid_slices_or_empty_fallbacks() {
         assert!((32..=12288).contains(&image.len()));
         assert_eq!(&image[8..12], b"KNLT");
         assert_eq!(
+            u32::from_le_bytes(image[12..16].try_into().unwrap()),
+            0x0088_0000 + (image.len().div_ceil(256) * 16) as u32
+        );
+        assert_eq!(
             u32::from_le_bytes(image[24..28].try_into().unwrap()) as usize,
             image.len()
         );

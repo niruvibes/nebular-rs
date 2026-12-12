@@ -2,16 +2,14 @@
 
 ## pvvx/TLSRPGM
 
-The TLSR8359 firmware vendors the required UART2SWire headers and analog.c
-from pvvx/TLSRPGM. The firmware startup and linker layout are adapted from that
-project's cstartup_825x_floader.S and boot_825x.link.
+`firmware/src/startup_tlsr8359.S` and `firmware/tlsr8359.link` are adapted from
+the UART2SWire `cstartup_825x_floader.S` and `boot_825x.link` in pvvx/TLSRPGM.
 [Source repository](https://github.com/pvvx/TLSRPGM)
-
-The vendored register and GPIO headers retain their original Telink
-Semiconductor (Shanghai) Co., Ltd. copyright and license notices.
 
 Upstream TLSRPGM license text follows.
 
+> Copyright (c) pvvx / TLSRPGM contributors
+>
 > Permission is hereby granted, free of charge, to any person obtaining
 > a copy of this software and associated documentation files (the "Software"),
 > to deal in the Software without restriction, including without limitation the

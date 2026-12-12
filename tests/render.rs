@@ -1,8 +1,10 @@
 use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
 use nebular_rs::{
-    Canvas, DitherMode, FitMode, Framebuffer, Rotation,
+    Canvas, DitherMode, FitMode, FrameMirror, Framebuffer, Rotation,
     image::{Color, FRAME_LEN, HEIGHT, PLANE_LEN, Rect, TextFont, WIDTH, changed_ranges},
 };
+
+mod support;
 
 #[test]
 fn e3hg_packing_corners_and_orientation() {
@@ -196,4 +198,69 @@ fn drawing_primitives_and_bitmap_text() {
     assert_eq!(frame.get_pixel(0, 0), Some(Color::Black));
     assert_eq!(frame.get_pixel(20, 125), Some(Color::Black));
     assert_eq!(frame.get_pixel(200, 125), Some(Color::Red));
+}
+
+#[test]
+fn centered_text_draws_multiple_lines() {
+    let mut canvas = Canvas::new(48, 32);
+    canvas.centered_text("A\nA", Color::Black, &TextFont::Bitmap);
+    let ink = |x, y| canvas.as_rgb().get_pixel(x, y).0 == Color::Black.rgb();
+    assert!((0..16).any(|y| (16..32).any(|x| ink(x, y))));
+    assert!((16..32).any(|y| (16..32).any(|x| ink(x, y))));
+    assert!((0..32).all(|y| !ink(0, y) && !ink(47, y)));
+}
+
+#[test]
+fn text_at_maximum_coordinates_is_clipped() {
+    for font in [TextFont::Bitmap, TextFont::default()] {
+        let mut canvas = Canvas::new(48, 32);
+        canvas.draw_text(
+            i32::MAX - 1,
+            i32::MAX - 1,
+            "ABC\nDEF",
+            16.0,
+            Color::Black,
+            &font,
+        );
+        assert!(canvas.as_rgb().pixels().all(|p| p.0 == Color::White.rgb()));
+    }
+}
+
+#[test]
+fn cover_crops_extreme_aspect_ratio_before_resize() {
+    let source = DynamicImage::ImageRgb8(RgbImage::from_fn(1, 10_000, |_, y| {
+        Rgb(if (4_999..5_001).contains(&y) {
+            [220, 0, 0]
+        } else {
+            [255; 3]
+        })
+    }));
+    let canvas =
+        Canvas::from_image(&source, WIDTH, HEIGHT, FitMode::Cover, Rotation::Deg0).unwrap();
+    assert_eq!(canvas.dimensions(), (384, 184));
+    assert!(canvas.as_rgb().pixels().all(|p| p.0 == [220, 0, 0]));
+}
+
+#[test]
+fn frame_mirror_round_trips_and_rejects_corrupt_hex() {
+    let dir = support::TestDir::new();
+    let path = dir.0.join("state.json");
+    let mut frame = Framebuffer::filled(Color::Red);
+    frame.set_pixel(12, 17, Color::Black);
+    let mirror = FrameMirror::new("mock".to_owned(), 0x1234, 7, &frame);
+    std::fs::write(&path, serde_json::to_vec(&mirror).unwrap()).unwrap();
+    let mut loaded: FrameMirror = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        (&*loaded.port, loaded.token, loaded.partial_count),
+        ("mock", 0x1234, 7)
+    );
+    assert_eq!(loaded.frame().unwrap(), frame);
+    loaded.frame_hex.replace_range(..2, "gg");
+    assert!(
+        loaded
+            .frame()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid hex")
+    );
 }

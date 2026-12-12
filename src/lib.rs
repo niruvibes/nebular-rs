@@ -8,11 +8,14 @@ pub mod lut;
 pub mod protocol;
 pub mod sws;
 
-pub use device::NebularDevice;
+pub use device::{Config, NebularDevice, PanelInspection, RefreshMode, Slot, SlotLoadMode};
 pub use error::{Error, Result};
 pub use flasher::Flasher;
-pub use image::{Canvas, DitherMode, FitMode, Framebuffer, Rotation};
-pub use lut::Lut227;
+pub use image::{
+    Canvas, Color, DitherMode, FitMode, FrameMirror, Framebuffer, Patch, Rect, Rotation, TextFont,
+    Window,
+};
+pub use lut::{FrameRate, Lut227, LutBuilder, Polarity};
 pub use sws::SwsTransport;
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));

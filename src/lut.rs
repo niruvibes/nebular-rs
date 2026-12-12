@@ -3,12 +3,13 @@ use std::path::Path;
 use crate::{Result, error::invalid};
 
 pub const LUT_LEN: usize = 227;
-pub const DEFAULT_BORDER: u8 = 0x3c;
+pub const DEFAULT_BORDER: u8 = 0x80;
 pub const LUT_MAGIC: u32 = 0x54554c4e;
 const FR: usize = 224;
 const TABLE_LEN: usize = 56;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Polarity {
     Ground,
     Positive,

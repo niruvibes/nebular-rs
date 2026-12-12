@@ -14,27 +14,51 @@ const VARIANTS: [(&str, &str, Option<&str>); 2] = [
 ];
 const SOURCES: &[&str] = &[
     "startup_tlsr8359.S",
-    "analog.c",
     "board.c",
     "protocol.c",
     "panel.c",
     "flash_store.c",
     "main.c",
 ];
+const COMPILER_NAMES: [&str; 2] = ["tc32-elf-gcc.exe", "tc32-elf-gcc"];
 
 fn main() {
     println!("cargo:rerun-if-changed=firmware/");
     println!("cargo:rerun-if-env-changed=NEBULAR_TC32_BIN");
     println!("cargo:rerun-if-env-changed=NEBULAR_SKIP_FW_BUILD");
-    println!("cargo:rerun-if-env-changed=PATH");
+    let skip = env::var("NEBULAR_SKIP_FW_BUILD").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    let compiler_override = env::var_os("NEBULAR_TC32_BIN").filter(|path| !path.is_empty());
+    if !skip && compiler_override.is_none() {
+        println!("cargo:rerun-if-env-changed=PATH");
+    }
 
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let firmware = root.join("firmware");
-    let compiler = (env::var_os("NEBULAR_SKIP_FW_BUILD").is_none()
-        && firmware.join("src/main.c").is_file())
-    .then(|| find_compiler(&root))
-    .flatten();
+    let has_source = firmware.join("src/main.c").is_file();
+    let compiler = if skip {
+        None
+    } else if let Some(path) = compiler_override.as_deref() {
+        let path = root.join(path);
+        let compiler = find_compiler_in(&path).unwrap_or_else(|| {
+            panic!(
+                "NEBULAR_TC32_BIN points to {}, which does not resolve to a working tc32-elf-gcc executable",
+                path.display()
+            )
+        });
+        has_source.then_some(compiler)
+    } else if has_source {
+        env::var_os("PATH").and_then(|path| {
+            env::split_paths(&path).find_map(|directory| find_compiler_in(&root.join(directory)))
+        })
+    } else {
+        None
+    };
 
     let mut generated = String::new();
     let mut available = true;
@@ -47,6 +71,8 @@ fn main() {
         } else {
             let fallback = firmware.join("build").join(&filename);
             if fallback.is_file() {
+                println!("cargo:warning=Using prebuilt firmware/build/{filename}");
+                validate_binary(&fallback);
                 fs::copy(fallback, &target).expect("copy prebuilt TC32 firmware");
                 true
             } else {
@@ -55,11 +81,11 @@ fn main() {
         };
         available &= found;
         if found {
-            validate_binary(&target);
             generated.push_str(&format!(
                 "pub const {constant}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{filename}\"));\n"
             ));
         } else {
+            println!("cargo:warning=Embedding an empty firmware slice for {filename}");
             generated.push_str(&format!("pub const {constant}: &[u8] = &[];\n"));
         }
     }
@@ -69,30 +95,30 @@ fn main() {
     fs::write(out.join("embedded.rs"), generated).expect("write embedded firmware bindings");
 }
 
-fn find_compiler(root: &Path) -> Option<PathBuf> {
-    let override_path = env::var_os("NEBULAR_TC32_BIN")
-        .map(PathBuf::from)
-        .into_iter();
-    let path = env::var_os("PATH");
-    let from_path = path.as_ref().into_iter().flat_map(env::split_paths);
-    let bundled = root.join("../eink/upstream/ATC_TLSR_Paper/Firmware/tc32_windows/bin");
-    for candidate in override_path.chain(from_path).chain([bundled]) {
-        let candidate = if candidate.is_absolute() {
-            candidate
-        } else {
-            root.join(candidate)
-        };
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        for name in ["tc32-elf-gcc.exe", "tc32-elf-gcc"] {
-            let compiler = candidate.join(name);
-            if compiler.is_file() {
-                return Some(compiler);
-            }
-        }
+fn find_compiler_in(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        let name = path.file_name()?;
+        return (COMPILER_NAMES
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+            && is_tc32_compiler(path))
+        .then(|| path.to_path_buf());
     }
-    None
+    COMPILER_NAMES
+        .iter()
+        .map(|name| path.join(name))
+        .find(|compiler| is_tc32_compiler(compiler))
+}
+
+fn is_tc32_compiler(path: &Path) -> bool {
+    path.is_file()
+        && Command::new(path)
+            .arg("-dumpmachine")
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).trim() == "tc32-elf"
+            })
 }
 
 fn compile(compiler: &Path, firmware: &Path, out: &Path, name: &str, variant: Option<&str>) {
@@ -160,14 +186,10 @@ fn compile(compiler: &Path, firmware: &Path, out: &Path, name: &str, variant: Op
         "{name}: _end_bss_ at {bss_end:#x} overlaps the framebuffer"
     );
     let blocks = symbol(&symbols, "_ramcode_size_div_16_");
-    let bytes = validate_binary(&binary);
-    let load = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    let size = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    let expected_blocks = validate_binary(&binary);
     assert!(
-        load == 0x00880000 + blocks
-            && size as usize == bytes.len()
-            && blocks as usize == bytes.len().div_ceil(256) * 16,
-        "{name}: boot header does not cover the entire binary"
+        blocks == expected_blocks,
+        "{name}: _ramcode_size_div_16_ is {blocks}, expected {expected_blocks}"
     );
 }
 
@@ -199,12 +221,20 @@ fn symbol(symbols: &str, name: &str) -> u32 {
         .unwrap_or_else(|| panic!("missing TC32 symbol {name}"))
 }
 
-fn validate_binary(path: &Path) -> Vec<u8> {
+fn validate_binary(path: &Path) -> u32 {
     let bytes = fs::read(path).expect("read TC32 binary");
     assert!(
         (32..=12288).contains(&bytes.len()) && bytes.get(8..12) == Some(b"KNLT"),
         "{} must have KNLT at offset 8 and be 32..12288 bytes",
         path.display()
     );
-    bytes
+    let expected_blocks = bytes.len().div_ceil(256) as u32 * 16;
+    let load = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let size = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    assert!(
+        load == 0x00880000 + expected_blocks && size as usize == bytes.len(),
+        "{}: boot header does not cover the entire binary",
+        path.display()
+    );
+    expected_blocks
 }

@@ -7,7 +7,6 @@ use nebular_rs::{
 
 #[test]
 fn reference_sws_encoding() {
-    // Produced by diagnostics/nebular_probe.py's sws_write.
     let cases = [
         (
             0x602,
@@ -102,7 +101,7 @@ fn corrupted_and_overlength_candidates_resynchronize() {
     let mut invalid = packet(Op::Ping, 0, &[0; 28]);
     invalid[25] = 1;
     let mut over_length = packet(Op::Ping, 0, &[]);
-    over_length[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
+    over_length[16..18].copy_from_slice(&29_u16.to_le_bytes());
     let mut decoder = PacketDecoder::default();
     let valid = packet(Op::FlashRead, 0, b"NEB1\0\x01");
     let error_reply = packet(Op::SlotLoad, 7, &[]);
@@ -113,6 +112,50 @@ fn corrupted_and_overlength_candidates_resynchronize() {
     assert_eq!(reply.status, Status::SlotEmpty);
     assert!(reply.check(Op::SlotLoad).is_err());
     assert!(decoder.next_packet().is_none());
+}
+
+#[test]
+fn overlength_headers_are_rejected_at_each_opcode_limit() {
+    for (op, max) in [
+        (Op::Ping, 28),
+        (Op::FullRefresh, 8),
+        (Op::RegionRefresh, 8),
+        (Op::PartialBwRefresh, 8),
+        (Op::FastBwFull, 8),
+        (Op::CleanRefresh, 8),
+        (Op::ClearScreen, 8),
+        (Op::SetLut, 0),
+        (Op::PanelSleep, 0),
+        (Op::PanelWake, 2),
+        (Op::InspectPanel, 75),
+        (Op::SetLed, 1),
+        (Op::FlashRead, 256),
+        (Op::SlotList, 640),
+        (Op::SlotSave, 0),
+        (Op::SlotLoad, 8),
+        (Op::SlotErase, 0),
+        (Op::ConfigGet, 16),
+        (Op::ConfigSet, 0),
+        (Op::Reboot, 0),
+        (Op::Boot, 28),
+        (Op::Progress, 2),
+    ] {
+        let mut decoder = PacketDecoder::default();
+        decoder.push(&packet(op, 0, &vec![0; usize::from(max)]));
+        assert_eq!(
+            decoder.next_packet().unwrap().payload.len(),
+            usize::from(max)
+        );
+        let mut overlength = packet(op, 0, &[]);
+        overlength[16..18].copy_from_slice(&(max + 1_u16).to_le_bytes());
+        decoder.push(&overlength[..20]);
+        decoder.push(&packet(Op::PanelSleep, 0, &[]));
+        assert_eq!(
+            decoder.next_packet().unwrap().op,
+            Op::PanelSleep as u16,
+            "{op:?}"
+        );
+    }
 }
 
 #[test]
@@ -131,7 +174,7 @@ fn boot_info_and_refresh_payloads() {
     assert_eq!(info.chip_id, [0, 2, 0x62, 0x55]);
     assert_eq!(info.jedec, [0xeb, 0x60, 0x13]);
     assert_eq!(
-        (info.partial_count, info.temp_raw, info.uptime_ticks),
+        (info.partial_count, info.temp_raw, info.uptime_ms),
         (0x123, 0x1a80, 0x0201_fefa)
     );
     let result = RefreshResult::parse(&[0x47, 0x27, 0, 0, 8, 0, 0x80, 0xfe]).unwrap();

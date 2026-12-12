@@ -1,8 +1,7 @@
 #ifndef NEBULAR_H
 #define NEBULAR_H
 
-#include <stdint.h>
-#include "common.h"
+#include "tlsr8359.h"
 
 #ifndef RAM_ONLY_SAFE
 #define RAM_ONLY_SAFE 0
@@ -28,6 +27,7 @@ enum {
 #define FB_PREV_BW ((volatile uint8_t *)0x848500u)
 #define LUT_RAM ((volatile uint8_t *)0x84a780u)
 #define MAILBOX_RAM ((volatile uint32_t *)0x84a880u)
+#define MAILBOX_DOORBELL ((volatile uint8_t *)0x84a8c4u)
 #define SCRATCH_RAM ((uint8_t *)0x84a980u)
 #define BOOT_MAGIC 0x3142454eu
 #define CRC32_INIT 0xffffffffu
@@ -124,6 +124,8 @@ uint32_t get_le32(const volatile uint8_t *data);
 void delay_cycles(uint32_t cycles);
 void delay_ms(uint32_t ms);
 uint32_t uptime_ms(void);
+uint8_t analog_read(uint8_t addr);
+void analog_write(uint8_t addr, uint8_t value);
 void pin_write(unsigned int pin, bool high);
 void pin_output(unsigned int pin, bool high);
 void board_init(void);
@@ -134,7 +136,7 @@ void uart_flush(void);
 void protocol_init(uint32_t token);
 void reply(uint32_t seq, uint16_t op, Status status, const uint8_t *data, uint16_t size);
 void refresh_started(uint8_t mode);
-void request_read(Request *request, uint32_t seq);
+void request_read(Request *request);
 bool request_crc_valid(const Request *request);
 
 void panel_init(void);
@@ -149,10 +151,12 @@ void flash_wake(void);
 void flash_identify(void);
 Status flash_read(uint32_t address, volatile uint8_t *data, uint32_t size);
 Status slot_list(uint8_t *out);
-Status slot_save(uint32_t slot, uint32_t flags, const uint8_t *name);
 Status slot_load(uint32_t slot);
-Status slot_erase(uint32_t slot);
 void config_get(Config *config);
+#if !RAM_ONLY_SAFE
+Status slot_save(uint32_t slot, uint32_t flags, const uint8_t *name);
+Status slot_erase(uint32_t slot);
 Status config_set(Config *config, const uint32_t *args);
+#endif
 
 #endif

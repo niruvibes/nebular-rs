@@ -83,7 +83,15 @@ impl SwsTransport {
             .open()?;
         port.write_data_terminal_ready(false)?;
         port.write_request_to_send(false)?;
-        Ok(Self { port, name })
+        Ok(Self::from_port(name, port))
+    }
+
+    /// Wrap an open serial port configured for the SWS UART.
+    pub fn from_port(name: impl Into<String>, port: Box<dyn SerialPort>) -> Self {
+        Self {
+            port,
+            name: name.into(),
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -145,23 +153,20 @@ impl SwsTransport {
         }
         self.write(0xb2, &[55])?;
         self.write(0x602, &[0x05])?;
-        for (address, data) in [
-            (0x63, &[0xff][..]),
-            (0x64, &[0xff, 0xff]),
-            (0x66, &[0x86]),
-            (0x622, &[0]),
-        ] {
-            self.write(address, data)?;
-        }
-        Ok(())
+        self.enable_clocks()?;
+        self.write(0x622, &[0])
+    }
+
+    fn enable_clocks(&mut self) -> Result<()> {
+        self.write(0x63, &[0xff])?;
+        self.write(0x64, &[0xff, 0xff])?;
+        self.write(0x66, &[0x86])
     }
 
     pub fn check_register_uart(&mut self) -> Result<()> {
+        self.enable_clocks()?;
         for (address, data) in [
-            (0x63, &[0xff][..]),
-            (0x64, &[0xff, 0xff]),
-            (0x66, &[0x86]),
-            (0x60, &[4]),
+            (0x60, &[4][..]),
             (0x60, &[0]),
             (0xc20, &[0]),
             (0x94, &[3, 0x80, 0x0c, 0]),
